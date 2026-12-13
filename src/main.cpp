@@ -198,6 +198,20 @@ CommandLine ParseCommandLine(int argc, wchar_t** argv) {
             result.probeTerminal = true;
             continue;
         }
+        if (arg == L"--window") {
+            result.app.separateWindow = true;
+            continue;
+        }
+        if (arg == L"--no-window") {
+            result.app.separateWindow = false;
+            continue;
+        }
+        // Internal: this process is the display window opened by the parent.
+        if (arg == L"--child-display") {
+            result.app.childDisplay = true;
+            result.app.separateWindow = false;
+            continue;
+        }
 
         std::wstring value;
         int take = TakeValue(arg, L"--lang", argc, argv, i, value);
@@ -331,6 +345,33 @@ CommandLine ParseCommandLine(int argc, wchar_t** argv) {
             continue;
         }
 
+        take = TakeValue(arg, L"--prefetch", argc, argv, i, value);
+        if (take != 0) {
+            if (take < 0) {
+                result.valid = false;
+                result.error = Tr(L"--prefetch needs a number.",
+                                  L"--prefetch 需要一个数值。");
+                return result;
+            }
+            int frames = 0;
+            bool valid = ParseIntValue(value, frames) && frames >= 0 &&
+                         frames <= 100000;
+            if (!valid && (util::EqualsIgnoreCase(value, L"unlimited") ||
+                           util::EqualsIgnoreCase(value, L"无限"))) {
+                frames = 0;
+                valid = true;
+            }
+            if (!valid) {
+                result.valid = false;
+                result.error = Tr(
+                    L"Prefetch frames must be 0-100000; 0 means unlimited.",
+                    L"预加载帧数必须是 0-100000 之间的整数，0 表示无限。");
+                return result;
+            }
+            result.app.prefetchFrames = frames;
+            continue;
+        }
+
         take = TakeValue(arg, L"--aspect", argc, argv, i, value);
         if (take != 0) {
             if (take < 0) {
@@ -403,6 +444,34 @@ CommandLine ParseCommandLine(int argc, wchar_t** argv) {
                 return result;
             }
             result.app.savePath = value;
+            continue;
+        }
+
+        // Internal: the parent passes a path where the display window writes
+        // the grid it used and whether playback was stopped early.
+        take = TakeValue(arg, L"--result-file", argc, argv, i, value);
+        if (take != 0) {
+            if (take < 0) {
+                result.valid = false;
+                result.error = Tr(L"--result-file needs a path.",
+                                  L"--result-file 需要一个路径。");
+                return result;
+            }
+            result.app.resultFile = value;
+            continue;
+        }
+
+        // Internal: the display window publishes the playback position so the
+        // original window can draw the status line.
+        take = TakeValue(arg, L"--status-file", argc, argv, i, value);
+        if (take != 0) {
+            if (take < 0) {
+                result.valid = false;
+                result.error = Tr(L"--status-file needs a path.",
+                                  L"--status-file 需要一个路径。");
+                return result;
+            }
+            result.app.statusFile = value;
             continue;
         }
 
@@ -504,6 +573,14 @@ int wmain(int argc, wchar_t** argv) {
         // colors when the console supports them; a saved HTML file can still
         // be colored even if stdout is redirected.
         commandLine.app.render.color = commandLine.colorMode != 0;
+
+        // The display window is opened by the parent; take the foreground so
+        // Space / - / + / Q work without an extra click.
+        if (commandLine.app.childDisplay) {
+            if (HWND consoleWindow = GetConsoleWindow()) {
+                SetForegroundWindow(consoleWindow);
+            }
+        }
 
         if (commandLine.probeTerminal) {
             console::TerminalMetrics metrics;

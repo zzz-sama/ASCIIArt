@@ -9,9 +9,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <utility>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <utility>
 
 using Microsoft::WRL::ComPtr;
 
@@ -792,27 +793,30 @@ bool VideoPlayer::DecodeFrame(RgbaImage& image, std::wstring& error) {
 
 void VideoPlayer::DiscardFrame() { pendingSample_.Reset(); }
 
-bool VideoPlayer::Rewind(std::wstring& error) {
+bool VideoPlayer::Seek(double seconds, std::wstring& error) {
     if (!reader_) {
         error = Tr(L"The video is not open.", L"视频尚未打开。");
         return false;
     }
-
+    if (!std::isfinite(seconds) || seconds < 0.0) {
+        seconds = 0.0;
+    }
     PROPVARIANT position;
     PropVariantInit(&position);
     position.vt = VT_I8;
-    position.hVal.QuadPart = 0;
-
-    HRESULT hr = reader_->SetCurrentPosition(GUID_NULL, position);
+    position.hVal.QuadPart = static_cast<LONGLONG>(seconds * 10000000.0);
+    const HRESULT hr = reader_->SetCurrentPosition(GUID_NULL, position);
     PropVariantClear(&position);
     if (FAILED(hr)) {
-        error = std::wstring(Tr(L"Cannot rewind the video: ",
-                                L"无法回到视频开头：")) +
+        error = std::wstring(Tr(L"Cannot seek in the video: ",
+                                L"无法跳转视频位置：")) +
                 util::FormatHResult(hr);
         return false;
     }
     return true;
 }
+
+bool VideoPlayer::Rewind(std::wstring& error) { return Seek(0.0, error); }
 
 VideoPrefetcher::~VideoPrefetcher() { Stop(); }
 
@@ -820,6 +824,7 @@ bool VideoPrefetcher::Open(const std::wstring& path, std::wstring& error) {
     error.clear();
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        path_ = path;
         info_ = {};
         openError_.clear();
         error_.clear();
@@ -843,16 +848,68 @@ bool VideoPrefetcher::Open(const std::wstring& path, std::wstring& error) {
 }
 
 void VideoPrefetcher::Configure(int targetWidth, int targetHeight,
-                                double interval, bool loop) {
+                                double interval, bool loop,
+                                std::size_t queueCapacity) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         targetWidth_ = targetWidth;
         targetHeight_ = targetHeight;
         interval_ = interval > 0.0 ? interval : 1.0 / 24.0;
         loop_ = loop;
+        capacity_ = queueCapacity;
         configured_ = true;
     }
     ready_.notify_all();
+}
+
+void VideoPrefetcher::SetTargetSize(int width, int height) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    requestedWidth_ = width;
+    requestedHeight_ = height;
+    resizeRequested_ = true;
+}
+
+void VideoPrefetcher::RestartAt(double position, int width, int height) {
+    bool revive = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_) {
+            return;
+        }
+        queue_.clear();
+        requestedWidth_ = width;
+        requestedHeight_ = height;
+        targetWidth_ = width;
+        targetHeight_ = height;
+        resizeRequested_ = true;
+        seekSeconds_ = std::max(0.0, position);
+        seekRequested_ = true;
+        // If decoding already reached the end (e.g. an unlimited prefetch),
+        // the worker has stopped; revive it below so the new size still
+        // applies from the current position.
+        revive = ended_;
+    }
+    space_.notify_all();
+
+    if (!revive) {
+        return;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_ || path_.empty()) {
+            return;
+        }
+        opened_ = false;
+        configured_ = true;
+        ended_ = false;
+        skipUntilPts_ = -1.0;
+        error_.clear();
+        openError_.clear();
+    }
+    worker_ = std::thread(&VideoPrefetcher::Run, this, path_);
 }
 
 bool VideoPrefetcher::TryPop(Frame& frame, bool& ended, std::wstring& error,
@@ -912,6 +969,7 @@ void VideoPrefetcher::Run(std::wstring path) {
         int targetHeight = 0;
         double interval = 1.0 / 24.0;
         bool loop = false;
+        std::size_t capacity = 4;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             ready_.wait(lock, [this] { return configured_ || stop_; });
@@ -919,9 +977,9 @@ void VideoPrefetcher::Run(std::wstring path) {
             targetHeight = targetHeight_;
             interval = interval_;
             loop = loop_;
+            capacity = capacity_;
         }
 
-        constexpr std::size_t kQueueCapacity = 4;
         bool failed = false;
         if (!stop_) {
             player.SetTargetSize(targetWidth, targetHeight);
@@ -929,11 +987,39 @@ void VideoPrefetcher::Run(std::wstring path) {
             double basePts = -1.0;
             double nextDisplay = 0.0;
             for (;;) {
+                int resizeWidth = 0;
+                int resizeHeight = 0;
+                bool resize = false;
+                double seekTo = -1.0;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     if (stop_) {
                         break;
                     }
+                    if (seekRequested_) {
+                        seekRequested_ = false;
+                        seekTo = seekSeconds_;
+                    }
+                    if (resizeRequested_) {
+                        resizeRequested_ = false;
+                        resizeWidth = requestedWidth_;
+                        resizeHeight = requestedHeight_;
+                        resize = true;
+                    }
+                }
+                if (resize) {
+                    player.SetTargetSize(resizeWidth, resizeHeight);
+                }
+                if (seekTo >= 0.0) {
+                    std::wstring seekError;
+                    if (player.Seek(seekTo, seekError)) {
+                        player.DiscardFrame();
+                        skipUntilPts_ = seekTo;
+                    }
+                    basePts = -1.0;
+                    nextDisplay = 0.0;
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    queue_.clear();
                 }
 
                 double pts = 0.0;
@@ -952,7 +1038,18 @@ void VideoPrefetcher::Run(std::wstring path) {
                     }
                     basePts = -1.0;
                     nextDisplay = 0.0;
+                    skipUntilPts_ = -1.0;
                     continue;
+                }
+
+                // Media Foundation seeks to the keyframe before the target;
+                // skip those earlier frames so playback resumes where it was.
+                if (skipUntilPts_ >= 0.0) {
+                    if (pts + 0.001 < skipUntilPts_) {
+                        player.DiscardFrame();
+                        continue;
+                    }
+                    skipUntilPts_ = -1.0;
                 }
 
                 if (basePts < 0.0) {
@@ -965,20 +1062,33 @@ void VideoPrefetcher::Run(std::wstring path) {
                 }
 
                 Frame frame;
-                if (!player.DecodeFrame(frame.image, error)) {
-                    failed = true;
-                    break;
-                }
-                frame.pts = pts;
-                {
-                    std::unique_lock<std::mutex> lock(mutex_);
-                    space_.wait(lock, [this] {
-                        return queue_.size() < kQueueCapacity || stop_;
-                    });
-                    if (stop_) {
+                try {
+                    if (!player.DecodeFrame(frame.image, error)) {
+                        failed = true;
                         break;
                     }
-                    queue_.push_back(std::move(frame));
+                    frame.pts = pts;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex_);
+                        space_.wait(lock, [this, capacity] {
+                            return capacity == 0 || queue_.size() < capacity ||
+                                   stop_;
+                        });
+                        if (stop_) {
+                            break;
+                        }
+                        queue_.push_back(std::move(frame));
+                    }
+                } catch (const std::bad_alloc&) {
+                    // Only reachable with a large or unlimited prefetch count:
+                    // stop buffering instead of letting the worker die.
+                    error = Tr(
+                        L"Not enough memory to buffer more video frames. "
+                        L"Lower the prefetch count or the output size.",
+                        L"内存不足，无法继续预加载视频帧。"
+                        L"请减少预加载帧数或输出尺寸。");
+                    failed = true;
+                    break;
                 }
                 ready_.notify_all();
 

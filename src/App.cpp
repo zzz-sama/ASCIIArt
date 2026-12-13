@@ -18,13 +18,17 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -138,6 +142,203 @@ std::string SizeText(int width, int height) {
 
 std::string FpsText(int fps) {
     return fps > 0 ? std::to_string(fps) : Tr8("auto", "自动");
+}
+
+std::string PrefetchText(int frames) {
+    return frames > 0 ? std::to_string(frames) : Tr8("unlimited", "无限");
+}
+
+// Quotes one argument for CreateProcessW (CommandLineToArgvW rules), so paths
+// and custom charsets that contain spaces, quotes or backslashes survive.
+std::wstring QuoteArg(const std::wstring& arg) {
+    std::wstring quoted = L"\"";
+    std::size_t backslashes = 0;
+    for (const wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (ch == L'"') {
+            quoted.append(backslashes * 2 + 1, L'\\');
+            quoted += L'"';
+            backslashes = 0;
+            continue;
+        }
+        quoted.append(backslashes, L'\\');
+        backslashes = 0;
+        quoted += ch;
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted += L'"';
+    return quoted;
+}
+
+std::wstring ExecutablePath() {
+    std::wstring buffer(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(
+        nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    buffer.resize(length);
+    return buffer;
+}
+
+std::wstring MakeResultPath() {
+    wchar_t tempDir[MAX_PATH] = {};
+    const DWORD length = GetTempPathW(MAX_PATH, tempDir);
+    std::wstring path = length > 0 ? std::wstring(tempDir, length) : L".\\";
+    path += L"asciiart-display-";
+    path += std::to_wstring(GetCurrentProcessId());
+    path += L"-";
+    path += std::to_wstring(GetTickCount64());
+    path += L".tmp";
+    return path;
+}
+
+bool SpawnDisplayWindow(const std::wstring& commandLine, HANDLE& process) {
+    const std::wstring exe = ExecutablePath();
+    if (exe.empty() || commandLine.empty()) {
+        return false;
+    }
+    std::vector<wchar_t> mutableCommand(commandLine.begin(),
+                                        commandLine.end());
+    mutableCommand.push_back(L'\0');
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(exe.c_str(), mutableCommand.data(), nullptr, nullptr,
+                        FALSE, CREATE_NEW_CONSOLE, nullptr, nullptr, &startup,
+                        &info)) {
+        return false;
+    }
+    CloseHandle(info.hThread);
+    process = info.hProcess;
+    return true;
+}
+
+std::string ReadTextFile(const std::wstring& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(input),
+                       std::istreambuf_iterator<char>());
+}
+
+void WriteTextFile(const std::wstring& path, const std::string& text) {
+    if (path.empty()) {
+        return;
+    }
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (output) {
+        output << text;
+    }
+}
+
+long long ResultInt(const std::string& text, const std::string& key,
+                    long long fallback) {
+    const std::string prefix = key + "=";
+    const std::size_t start = text.find(prefix);
+    if (start == std::string::npos) {
+        return fallback;
+    }
+    std::size_t end = text.find('\n', start);
+    if (end == std::string::npos) {
+        end = text.size();
+    }
+    const char* begin = text.c_str() + start + prefix.size();
+    char* parsedEnd = nullptr;
+    const long long value = std::strtoll(begin, &parsedEnd, 10);
+    if (parsedEnd == begin) {
+        return fallback;
+    }
+    return value;
+}
+
+double ResultDouble(const std::string& text, const std::string& key,
+                    double fallback) {
+    const std::string prefix = key + "=";
+    const std::size_t start = text.find(prefix);
+    if (start == std::string::npos) {
+        return fallback;
+    }
+    std::size_t end = text.find('\n', start);
+    if (end == std::string::npos) {
+        end = text.size();
+    }
+    const char* begin = text.c_str() + start + prefix.size();
+    char* parsedEnd = nullptr;
+    const double value = std::strtod(begin, &parsedEnd);
+    if (parsedEnd == begin) {
+        return fallback;
+    }
+    return value;
+}
+
+std::string ResultText(const std::string& text, const std::string& key) {    const std::string prefix = key + "=";
+    const std::size_t start = text.find(prefix);
+    if (start == std::string::npos) {
+        return {};
+    }
+    std::size_t end = text.find('\n', start);
+    if (end == std::string::npos) {
+        end = text.size();
+    }
+    return text.substr(start + prefix.size(), end - start - prefix.size());
+}
+
+// Builds the command line for the display window: the same input and display
+// settings, plus the internal flags that make the child report back instead of
+// prompting.
+std::wstring BuildDisplayCommand(const AppOptions& options,
+                                 const std::wstring& path,
+                                 const std::wstring& resultPath,
+                                 const std::wstring& statusPath) {
+    std::wstring command = QuoteArg(ExecutablePath()) + L" " + QuoteArg(path);
+    command += L" --child-display --no-window";
+    command += L" --result-file " + QuoteArg(resultPath);
+    if (!statusPath.empty()) {
+        command += L" --status-file " + QuoteArg(statusPath);
+    }
+    if (options.render.width > 0) {
+        command += L" --width " + std::to_wstring(options.render.width);
+    }
+    if (options.render.height > 0) {
+        command += L" --height " + std::to_wstring(options.render.height);
+    }
+    if (!options.render.color) {
+        command += L" --no-color";
+    }
+    if (options.render.invert) {
+        command += L" --invert";
+    }
+    if (options.render.gamma != 1.0) {
+        command += L" --gamma " +
+                   util::ToWide(util::Number(options.render.gamma, 3));
+    }
+    if (options.render.fps > 0) {
+        command += L" --fps " + std::to_wstring(options.render.fps);
+    }
+    if (options.aspectExplicit) {
+        command += L" --aspect " +
+                   util::ToWide(util::Number(options.render.aspect, 3));
+    }
+    if (options.render.loop) {
+        command += L" --loop";
+    }
+    if (!options.fitConsole) {
+        command += L" --no-fit";
+    }
+    command += L" --color-tolerance " +
+               std::to_wstring(options.render.colorTolerance);
+    command += L" --prefetch " + std::to_wstring(options.prefetchFrames);
+    std::string glyphs;
+    for (const auto& glyph : options.render.charset.glyphs) {
+        glyphs += glyph;
+    }
+    command += L" --charset " + QuoteArg(util::ToWide(glyphs));
+    command += (CurrentLanguage() == Language::Chinese) ? L" --lang zh"
+                                                       : L" --lang en";
+    return command;
 }
 
 bool AskYesNo(const std::string& prompt) {
@@ -314,6 +515,43 @@ std::string MakeStatusLine(double position, const VideoInfo& info,
         }
     }
     return status;
+}
+
+// Waits for the display window and, while it runs, draws the playback status
+// line in this (original) window from the state the child publishes.
+DWORD WaitForDisplayWindow(HANDLE process, const std::wstring& statusPath) {
+    bool wroteStatus = false;
+    for (;;) {
+        if (WaitForSingleObject(process, 150) == WAIT_OBJECT_0) {
+            break;
+        }
+        if (statusPath.empty()) {
+            continue;
+        }
+        const std::string status = ReadTextFile(statusPath);
+        if (status.empty() || status.find("pos=") == std::string::npos) {
+            continue;  // being rewritten, or not published yet
+        }
+        VideoInfo info;
+        info.duration = ResultDouble(status, "duration", 0.0);
+        const double position = ResultDouble(status, "pos", 0.0);
+        const bool paused = ResultInt(status, "paused", 0) != 0;
+        const double aspect = ResultDouble(status, "aspect", 0.5);
+        const std::string line =
+            MakeStatusLine(position, info, paused, aspect);
+        if (!wroteStatus) {
+            console::Out("\n");
+            wroteStatus = true;
+        }
+        console::Out("\r" + line + "\x1b[K");
+    }
+    if (wroteStatus) {
+        console::Out("\r\x1b[K");
+    }
+    DWORD exitCode = 1;
+    GetExitCodeProcess(process, &exitCode);
+    CloseHandle(process);
+    return exitCode;
 }
 
 void AppendInt(std::wstring& out, int value) {
@@ -505,12 +743,16 @@ void PrintCommandLineHelp() {
         "      --color-tolerance <n>\n"
         "                        terminal color deadband, default 6, range 0-255;\n"
         "                        larger sends fewer escape sequences, 0 = exact colors\n"
+        "      --prefetch <n>    decoded frames buffered ahead, default 4, range 0-100000;\n"
+        "                        0 = unlimited (memory permitting)\n"
         "  -l, --loop            loop the video\n"
         "  -s, --save <file>     save image art (.txt or .html; .txt when no extension)\n"
         "      --no-display      save only, do not display image art\n"
         "      --fit             shrink font / enlarge window for large resolutions (default)\n"
         "      --no-fit          never change the font or window\n"
         "      --probe-terminal  report the terminal's character cell size (diagnostics)\n"
+        "      --window          show the art in a separate console window (default)\n"
+        "      --no-window       show the art in the current console window\n"
         "      --charset <chars> custom charset (dark to light), or a preset name\n"
         "      --preset <name>   charset preset: standard / detailed / blocks / minimal\n"
         "      --lang <en|zh>    interface language (default: system language, English fallback)\n"
@@ -564,12 +806,16 @@ void PrintCommandLineHelp() {
         "      --color-tolerance <n>\n"
         "                        终端输出的颜色死区，默认 6，范围 0-255；\n"
         "                        越大发送的转义序列越少，0 = 精确颜色\n"
+        "      --prefetch <n>    预加载帧数，默认 4，范围 0-100000；\n"
+        "                        0 = 无限（受内存限制）\n"
         "  -l, --loop            循环播放视频\n"
         "  -s, --save <文件>     保存图片字符画（.txt 或 .html；无扩展名时保存为 .txt）\n"
         "      --no-display      只保存，不显示图片字符画\n"
         "      --fit             大分辨率时自动缩小字体/放大窗口（默认开启）\n"
         "      --no-fit          禁止自动调整字体和窗口\n"
         "      --probe-terminal  查询终端的字符单元格尺寸（诊断用）\n"
+        "      --window          在独立的新窗口中显示字符画（默认）\n"
+        "      --no-window       在当前窗口中显示字符画\n"
         "      --charset <字符>  自定义字符集（从暗到亮），也可填预设名\n"
         "      --preset <名称>   字符集预设：standard / detailed / blocks / minimal\n"
         "      --lang <en|zh>    界面语言（默认跟随系统，非中/英时回退 en）\n"
@@ -674,11 +920,135 @@ int App::ProcessFile(const std::wstring& path, bool interactive) {
     }
 
     const MediaKind kind = DetectKind(path);
+
+    // Show the art in its own console window so messages and prompts in this
+    // window keep their normal (readable) font size.
+    if ((kind == MediaKind::Image || kind == MediaKind::Video) &&
+        options_.separateWindow && !options_.childDisplay &&
+        console::IsConsole() && console::IsInputConsole() &&
+        !(kind == MediaKind::Image && options_.noDisplay)) {
+        const std::wstring resultPath = MakeResultPath();
+        const std::wstring statusPath = resultPath + L".status";
+        const std::wstring command =
+            BuildDisplayCommand(options_, path, resultPath, statusPath);
+        console::Info(Tr8("  Opening a separate window for the art...\n",
+                          "  正在独立窗口中显示字符画...\n"));
+        HANDLE process = nullptr;
+        if (SpawnDisplayWindow(command, process)) {
+            const DWORD exitCode = WaitForDisplayWindow(process, statusPath);
+            const std::string result = ReadTextFile(resultPath);
+            DeleteFileW(resultPath.c_str());
+            DeleteFileW(statusPath.c_str());
+
+            if (kind == MediaKind::Video) {
+                if (exitCode != 0) {
+                    console::Err(Tr8(
+                        "  Playback failed; see the message in the display "
+                        "window.\n",
+                        "  播放失败，详情见显示窗口中的提示。\n"));
+                    return 1;
+                }
+                const bool quit = ResultInt(result, "quit", 0) != 0;
+                if (quit) {
+                    console::Out(
+                        Tr8("  Playback stopped.\n", "  已停止播放。\n"));
+                } else {
+                    console::Out(Tr8("  Playback finished: ",
+                                     "  播放结束: ") +
+                                 ToUtf8(util::FileNameOf(path)) + "\n");
+                }
+                const long long duration = ResultInt(result, "duration", 0);
+                if (duration > 0) {
+                    console::Out(Tr8("  Duration: ", "  视频时长: ") +
+                                 FormatTime(static_cast<double>(duration)) +
+                                 "\n");
+                }
+                const long long cols = ResultInt(result, "cols", 0);
+                const long long rows = ResultInt(result, "rows", 0);
+                const long long targetCols = ResultInt(result, "targetCols", 0);
+                const long long targetRows = ResultInt(result, "targetRows", 0);
+                if (targetCols > 0 && targetRows > 0 &&
+                    (targetCols != cols || targetRows != rows)) {
+                    console::Out(Tr8("  Note: target ", "  提示: 目标 ") +
+                                 std::to_string(targetCols) + "x" +
+                                 std::to_string(targetRows) +
+                                 Tr8(" was fitted to ", " 已适配为 ") +
+                                 std::to_string(cols) + "x" +
+                                 std::to_string(rows) + "。\n");
+                }
+                if (!options_.savePath.empty()) {
+                    console::Out(Tr8(
+                        "  Note: saving video as character art is not "
+                        "supported yet.\n",
+                        "  提示: 视频暂不支持保存为字符画文件。\n"));
+                }
+                const std::string audioError =
+                    ResultText(result, "audioError");
+                if (!audioError.empty()) {
+                    console::Out(Tr8("  Audio: not played (",
+                                     "  音频: 未播放（") +
+                                 audioError + ")\n");
+                }
+                if (interactive) {
+                    console::Pause(
+                        Tr8("  Press Enter to return to the main menu...",
+                            "  按 Enter 返回主菜单..."));
+                }
+                return 0;
+            }
+
+            if (exitCode != 0) {
+                console::Err(Tr8(
+                    "  Preview failed; see the message in the display "
+                    "window.\n",
+                    "  预览失败，详情见显示窗口中的提示。\n"));
+                return 1;
+            }
+            // The preview already happened in the other window. Render the
+            // same grid here only so the save questions can be asked, without
+            // displaying it again.
+            const long long cols = ResultInt(result, "cols", 0);
+            const long long rows = ResultInt(result, "rows", 0);
+            if (cols > 0 && rows > 0 && options_.render.width > 0 &&
+                options_.render.height > 0 &&
+                (cols != options_.render.width ||
+                 rows != options_.render.height)) {
+                console::Info(Tr8("  Note: target ", "  提示: 目标 ") +
+                              std::to_string(options_.render.width) + "x" +
+                              std::to_string(options_.render.height) +
+                              Tr8(" was fitted to the display window: ",
+                                  " 已适配显示窗口：") +
+                              std::to_string(cols) + "x" +
+                              std::to_string(rows) + "。\n");
+            }
+            options_.previewShown = true;
+            const int savedWidth = options_.render.width;
+            const int savedHeight = options_.render.height;
+            if (cols > 0 && rows > 0) {
+                options_.render.width = static_cast<int>(cols);
+                options_.render.height = static_cast<int>(rows);
+            }
+            const bool ok = ProcessImage(path, interactive);
+            options_.render.width = savedWidth;
+            options_.render.height = savedHeight;
+            options_.previewShown = false;
+            return ok ? 0 : 1;
+        }
+        console::Info(Tr8(
+            "  Note: cannot open a separate window; showing the art here.\n",
+            "  提示: 无法打开独立窗口，将在当前窗口显示。\n"));
+    }
+
     if (kind == MediaKind::Image) {
         return ProcessImage(path, interactive) ? 0 : 1;
     }
     if (kind == MediaKind::Video) {
-        return ProcessVideo(path, interactive) ? 0 : 1;
+        const bool ok = ProcessVideo(path, interactive);
+        if (!ok && options_.childDisplay && console::IsInputConsole()) {
+            console::Pause(Tr8("  Press Enter to close this window...",
+                               "  按 Enter 关闭此窗口..."));
+        }
+        return ok ? 0 : 1;
     }
 
     ReportError(
@@ -700,8 +1070,8 @@ bool App::ProcessImage(const std::wstring& path, bool interactive) {
         return false;
     }
 
-    bool display = !options_.noDisplay;
-    if (!display && options_.savePath.empty()) {
+    bool display = !options_.noDisplay && !options_.previewShown;
+    if (!display && options_.savePath.empty() && !options_.previewShown) {
         ReportError(
             Tr(L"--no-display was given but no output file was specified "
                L"with --save.",
@@ -709,12 +1079,16 @@ bool App::ProcessImage(const std::wstring& path, bool interactive) {
             interactive);
         return false;
     }
+    if (options_.previewShown && !interactive && options_.savePath.empty()) {
+        return true;  // already shown in the separate window, nothing to save
+    }
 
     int maxCols = std::numeric_limits<int>::max();
     int maxRows = std::numeric_limits<int>::max();
     if (display && console::IsConsole()) {
         maxCols = std::max(10, console::Width());
-        maxRows = std::max(4, console::Height() - 6);
+        maxRows = std::max(4, console::Height() -
+                                  (options_.childDisplay ? 0 : 6));
     }
 
     const bool exactSize =
@@ -738,8 +1112,8 @@ bool App::ProcessImage(const std::wstring& path, bool interactive) {
     bool fitTried = false;
     bool compact = false;
 
-    if (display && console::IsConsole() && explicitSize &&
-        options_.fitConsole &&
+    if (display && console::IsConsole() && !options_.childDisplay &&
+        explicitSize && options_.fitConsole &&
         (desired.cols > maxCols || desired.rows > maxRows)) {
         fitTried = true;
         bool fitCompact = false;
@@ -754,10 +1128,17 @@ bool App::ProcessImage(const std::wstring& path, bool interactive) {
     GridSize grid = FitGrid(
         image.width, image.height, options_.render.width,
         options_.render.height, maxCols, maxRows, options_.render.aspect);
+    if (options_.childDisplay &&
+        (grid.cols > maxCols || grid.rows > maxRows)) {
+        // The display window cannot ask the user to resize: use the largest
+        // grid that fits it instead of letting the art overflow.
+        grid = FitGrid(image.width, image.height, 0, 0, maxCols, maxRows,
+                       options_.render.aspect);
+    }
     bool manualFit = false;
 
-    if (display && console::IsConsole() && explicitSize &&
-        options_.fitConsole &&
+    if (display && console::IsConsole() && !options_.childDisplay &&
+        explicitSize && options_.fitConsole &&
         (desired.cols > maxCols || desired.rows > maxRows)) {
         const bool canSaveOnly = interactive || !options_.savePath.empty();
         const ManualFitMode mode = TryManualConsoleFit(
@@ -823,6 +1204,83 @@ bool App::ProcessImage(const std::wstring& path, bool interactive) {
             }
             return false;
         }
+    }
+
+    // Preview inside the display window: redraw whenever that window or its
+    // font is resized, so the art always fits the new character grid.
+    if (display && console::IsConsole() && options_.childDisplay) {
+        const bool artColor = options_.render.color && console::SupportsAnsi();
+        const int requestedW = options_.render.width;
+        const int requestedH = options_.render.height;
+        console::HideCursor(true);
+        int lastCols = -1;
+        int lastRows = -1;
+        AsciiFrame preview;
+        std::string art;
+        for (;;) {
+            const int cols = console::Width();
+            const int rows = console::Height();
+            if (cols != lastCols || rows != lastRows) {
+                lastCols = cols;
+                lastRows = rows;
+                if (!options_.aspectExplicit) {
+                    double measured = 0.0;
+                    if (TryMeasureAspect(measured)) {
+                        options_.render.aspect = measured;
+                    }
+                }
+                const int maxC = std::max(10, cols);
+                const int maxR = std::max(4, rows);
+                GridSize fitted = FitGrid(
+                    image.width, image.height, requestedW, requestedH, maxC,
+                    maxR, options_.render.aspect);
+                if (fitted.cols > maxC || fitted.rows > maxR) {
+                    fitted = FitGrid(image.width, image.height, 0, 0, maxC,
+                                     maxR, options_.render.aspect);
+                }
+                preview = RenderAscii(image, options_.render.charset, fitted,
+                                      options_.render);
+                art = FrameToAnsi(preview, options_.render.charset, artColor);
+                while (!art.empty() && art.back() == '\n') {
+                    art.pop_back();
+                }
+                WriteTextFile(options_.resultFile,
+                              "kind=image\ncols=" +
+                                  std::to_string(preview.cols) + "\nrows=" +
+                                  std::to_string(preview.rows) + "\n");
+                console::SetTitle(
+                    L"ASCIIArt - " + util::FileNameOf(path) + L" - " +
+                    std::to_wstring(preview.cols) + L"x" +
+                    std::to_wstring(preview.rows) +
+                    Tr(L" - press any key to close", L" - 按任意键关闭"));
+                console::Clear();
+                {
+                    console::NoWrap noWrap;
+                    console::Out(art);
+                }
+            }
+            if (console::KeyAvailable()) {
+                console::ReadKey();
+                break;
+            }
+            if (!console::IsInputConsole()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+        console::HideCursor(false);
+        console::Clear();
+        console::SetTitle(L"ASCIIArt");
+        return true;
+    }
+
+    if (options_.childDisplay) {
+        // The display window shows only the art, so it can use every row.
+        compact = true;
+        WriteTextFile(options_.resultFile,
+                      "kind=image\ncols=" + std::to_string(grid.cols) +
+                          "\nrows=" + std::to_string(grid.rows) + "\n");
     }
 
     const std::int64_t cellCount =
@@ -1009,7 +1467,10 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
 
     const VideoInfo info = player.Info();
     int maxCols = std::max(10, console::Width());
-    int maxRows = std::max(5, console::Height() - 3);
+    // The display window draws only the art; its status line is shown by the
+    // original window, so no row is reserved for it.
+    int maxRows = std::max(5, console::Height() -
+                                  (options_.childDisplay ? 0 : 3));
     const bool exactSize =
         options_.render.width > 0 && options_.render.height > 0;
     const bool explicitSize =
@@ -1030,7 +1491,7 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
     std::wstring fitError;
     bool compact = false;
 
-    if (explicitSize && options_.fitConsole &&
+    if (!options_.childDisplay && explicitSize && options_.fitConsole &&
         (desired.cols > maxCols || desired.rows > maxRows)) {
         bool fitCompact = false;
         if (fit.FitForGrid(desired.cols, desired.rows, 3, true, fitCompact,
@@ -1044,9 +1505,16 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
     GridSize grid = FitGrid(
         info.width, info.height, options_.render.width,
         options_.render.height, maxCols, maxRows, options_.render.aspect);
+    if (options_.childDisplay &&
+        (grid.cols > maxCols || grid.rows > maxRows)) {
+        // The display window cannot ask the user to resize; use the largest
+        // grid that fits instead of overflowing the window.
+        grid = FitGrid(info.width, info.height, 0, 0, maxCols, maxRows,
+                       options_.render.aspect);
+    }
     bool manualFit = false;
 
-    if (explicitSize && options_.fitConsole &&
+    if (!options_.childDisplay && explicitSize && options_.fitConsole &&
         (desired.cols > maxCols || desired.rows > maxRows)) {
         const ManualFitMode mode =
             TryManualConsoleFit(desired.cols, desired.rows, 3, false);
@@ -1088,6 +1556,9 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
     }
 
     const bool color = options_.render.color;
+    if (options_.childDisplay) {
+        compact = true;  // the original window owns the status line
+    }
     int statusRow = grid.rows + 2;
     // A zero cap follows the video's own rate. The playback loop drops frames
     // that miss their time slot, so a terminal that cannot keep up lowers the
@@ -1122,7 +1593,9 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
     // high-resolution video; software downsampling is the fallback. The
     // prefetcher now starts decoding ahead on its worker thread.
     player.Configure(std::max(1, grid.cols * 2), std::max(1, grid.rows * 2),
-                     frameInterval, options_.render.loop);
+                     frameInterval, options_.render.loop,
+                     static_cast<std::size_t>(
+                         std::max(0, options_.prefetchFrames)));
 
     // Keep the window at the size the grid was computed for during playback.
     console::LockWindowResize lockResize;
@@ -1168,6 +1641,18 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
     std::vector<std::wstring> rowCache;
     std::wstring statusCache;
 
+    // Grid changes restart decoding at the current position. The first frame
+    // after such a seek can be slightly behind the previous one (Media
+    // Foundation seeks to a keyframe); that must not be mistaken for a loop.
+    bool seekPending = false;
+    Clock::time_point seekDeadline = Clock::now();
+    auto restartPrefetch = [&](double position) {
+        seekPending = true;
+        seekDeadline = Clock::now() + std::chrono::seconds(2);
+        player.RestartAt(position >= 0.0 ? position : 0.0, grid.cols * 2,
+                         grid.rows * 2);
+    };
+
     // Re-renders the last decoded frame, used after a live aspect change.
     auto repaint = [&](double position, bool pausedNow, bool clearFirst) {
         RenderAsciiInto(videoFrame, options_.render.charset, grid,
@@ -1199,8 +1684,33 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
         if (updated.cols != grid.cols || updated.rows != grid.rows) {
             grid = updated;
             statusRow = grid.rows + 2;
+            // Restart decoding at the current position with the new grid size:
+            // the buffered old-size frames are dropped and re-decoded instead
+            // of being skipped, so playback continues smoothly and sharp.
+            restartPrefetch(lastPts);
         }
         return true;
+    };
+
+    // The original window draws the status line for the display window, so the
+    // playback state is published a few times per second.
+    Clock::time_point lastStatusWrite{};
+    auto publishStatus = [&](double position, bool pausedNow) {
+        if (!options_.childDisplay || options_.statusFile.empty()) {
+            return;
+        }
+        const Clock::time_point now = Clock::now();
+        if (lastStatusWrite.time_since_epoch().count() != 0 &&
+            now - lastStatusWrite < std::chrono::milliseconds(200)) {
+            return;
+        }
+        lastStatusWrite = now;
+        std::string text;
+        text += "pos=" + std::to_string(position) + "\n";
+        text += "duration=" + std::to_string(info.duration) + "\n";
+        text += "paused=" + std::string(pausedNow ? "1" : "0") + "\n";
+        text += "aspect=" + std::to_string(options_.render.aspect) + "\n";
+        WriteTextFile(options_.statusFile, text);
     };
 
     while (!quit) {
@@ -1237,7 +1747,11 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
         }
 
         const double pts = decoded.pts;
-        if (basePts < 0.0 || (lastPts >= 0.0 && pts + 0.001 < lastPts)) {
+        if (seekPending && Clock::now() > seekDeadline) {
+            seekPending = false;
+        }
+        const bool rewound = lastPts >= 0.0 && pts + 0.001 < lastPts;
+        if (basePts < 0.0 || (rewound && !seekPending)) {
             const bool restarted = basePts >= 0.0;
             basePts = pts;
             start = Clock::now();
@@ -1249,6 +1763,7 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
         }
         lastPts = pts;
         const double relative = std::max(0.0, pts - basePts);
+        publishStatus(relative, paused);
 
         const Clock::time_point target =
             start + std::chrono::duration_cast<Clock::duration>(
@@ -1290,6 +1805,7 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
                         grid = updated;
                         statusRow = grid.rows + 2;
                         gridRefitted = true;
+                        restartPrefetch(lastPts);
                     }
                 }
             }
@@ -1361,6 +1877,7 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
                 audio.Resume();
             }
             if (paused) {
+                publishStatus(relative, true);
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
             }
         }
@@ -1413,6 +1930,28 @@ bool App::ProcessVideo(const std::wstring& path, bool interactive) {
             "  提示: 如使用 Windows Terminal，可按 Ctrl+0 恢复字体。\n"));
     }
     console::Out("\n");
+
+    if (options_.childDisplay && !options_.resultFile.empty()) {
+        std::string audioLine =
+            audioError.empty() ? std::string() : util::ToUtf8(audioError);
+        for (char& ch : audioLine) {
+            if (ch == '\n' || ch == '\r') {
+                ch = ' ';
+            }
+        }
+        std::string result;
+        result += "kind=video\n";
+        result += "quit=" + std::string(quit ? "1" : "0") + "\n";
+        result += "cols=" + std::to_string(grid.cols) + "\n";
+        result += "rows=" + std::to_string(grid.rows) + "\n";
+        result += "duration=" +
+                  std::to_string(static_cast<long long>(info.duration + 0.5)) +
+                  "\n";
+        result += "targetCols=" + std::to_string(desired.cols) + "\n";
+        result += "targetRows=" + std::to_string(desired.rows) + "\n";
+        result += "audioError=" + audioLine + "\n";
+        WriteTextFile(options_.resultFile, result);
+    }
 
     if (interactive) {
         console::Pause(manualFit
@@ -1512,6 +2051,14 @@ void App::ShowSettings() {
             std::to_string(options_.render.colorTolerance) +
             Tr8("  (0 = exact, larger = faster)\n",
                 "  （0 = 精确颜色，越大输出越快）\n"));
+        console::Out(
+            Tr8("  9. Prefetch frames  : ", "  9. 预加载帧数    : ") +
+            PrefetchText(options_.prefetchFrames) + "\n");
+        console::Out(
+            Tr8(" 10. Media window     : ", " 10. 媒体窗口      : ") +
+            Tr8(options_.separateWindow ? "on" : "off",
+                options_.separateWindow ? "开" : "关") +
+            "\n");
         console::Out(Tr8(
             "\n"
             "  0. Back to main menu\n\n",
@@ -1519,7 +2066,7 @@ void App::ShowSettings() {
             "  0. 返回主菜单\n\n"));
 
         const std::wstring choice = console::ReadLine(
-            Tr8("  Choose [0-8]: ", "  请选择 [0-8]: "));
+            Tr8("  Choose [0-10]: ", "  请选择 [0-10]: "));
         if (choice == L"0" || choice.empty()) {
             return;
         }
@@ -1611,6 +2158,25 @@ void App::ShowSettings() {
                     "  输入无效，颜色死区保持不变。\n"));
                 console::Pause();
             }
+            continue;
+        }
+        if (choice == L"9") {
+            const std::wstring input = console::ReadLine(Tr8(
+                "  Prefetch frames 0-100000 (0 = unlimited, default 4): ",
+                "  预加载帧数 0-100000（0 = 无限，默认 4）: "));
+            int value = 0;
+            if (ParseInt(input, value) && value >= 0 && value <= 100000) {
+                options_.prefetchFrames = value;
+            } else {
+                console::Info(Tr8(
+                    "  Invalid input; the prefetch count is unchanged.\n",
+                    "  输入无效，预加载帧数保持不变。\n"));
+                console::Pause();
+            }
+            continue;
+        }
+        if (choice == L"10") {
+            options_.separateWindow = !options_.separateWindow;
             continue;
         }
     }

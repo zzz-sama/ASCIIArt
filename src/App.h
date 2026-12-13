@@ -9,6 +9,14 @@ struct AppOptions {
     bool noDisplay = false;
     bool fitConsole = true;  // temporarily shrink font / enlarge window if needed
     bool aspectExplicit = false;  // user picked an aspect; do not auto-measure
+    int prefetchFrames = 4;  // decoded frames buffered ahead; 0 = unlimited
+    // Show the art in a separate console window so prompts and messages stay
+    // readable in the original window (which never shrinks its font).
+    bool separateWindow = true;
+    bool childDisplay = false;   // internal: this process is the display window
+    bool previewShown = false;   // internal: the art was already shown elsewhere
+    std::wstring resultFile;     // internal: display window writes results here
+    std::wstring statusFile;     // internal: display window publishes playback state
     std::wstring savePath;
 
     AppOptions();
